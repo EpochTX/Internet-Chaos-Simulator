@@ -18,20 +18,20 @@ const CALLBACK_PATH = "/callback";
 
 export async function getChatGPTUser(): Promise<ChatGPTUser | null> {
   const requestHeaders = await headers();
-  const email = requestHeaders.get(USER_EMAIL_HEADER);
+  const email = requestHeaders.get(USER_EMAIL_HEADER)?.trim() ?? "";
   if (!email) return null;
 
   const encodedFullName = requestHeaders.get(USER_FULL_NAME_HEADER);
-  const fullName =
+  const decodedFullName =
     encodedFullName &&
     requestHeaders.get(USER_FULL_NAME_ENCODING_HEADER) === PERCENT_ENCODED_UTF8
-      ? safeDecodeURIComponent(encodedFullName)
+      ? safeDecodeURIComponent(encodedFullName)?.trim() || null
       : null;
 
   return {
-    displayName: fullName ?? email,
+    displayName: decodedFullName ?? email,
     email,
-    fullName,
+    fullName: decodedFullName,
   };
 }
 

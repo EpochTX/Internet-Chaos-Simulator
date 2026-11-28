@@ -120,13 +120,25 @@ function formatSpeed(kbps: number) {
   return `${kbps} kbps`;
 }
 
+const TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
 function timeLabel(date: Date) {
-  return new Intl.DateTimeFormat("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(date);
+  return TIME_FORMATTER.format(date);
+}
+
+function isSameConfig(left: ChaosConfig, right: ChaosConfig) {
+  return (
+    left.latencyMs === right.latencyMs &&
+    left.packetLoss === right.packetLoss &&
+    left.bandwidthKbps === right.bandwidthKbps &&
+    left.dnsDown === right.dnsDown &&
+    left.failureRate === right.failureRate
+  );
 }
 
 function RangeControl({
@@ -180,18 +192,41 @@ export default function Home() {
   const [config, setConfig] = useState<ChaosConfig>(DEFAULT_CONFIG);
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState(false);
+  const [engineBypassed, setEngineBypassed] = useState(false);
   const [payloadKb, setPayloadKb] = useState(32);
   const [results, setResults] = useState<TestResult[]>([]);
   const [running, setRunning] = useState(false);
   const [autoMode, setAutoMode] = useState(false);
   const failureReasons = useRef(new Map<string, string>());
+  const pendingRequestIds = useRef(new Set<string>());
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const configRef = useRef<ChaosConfig>(config);
   const runningRef = useRef(false);
+  const unmountedRef = useRef(false);
 
   const score = useMemo(() => severityOf(config), [config]);
   const misery = miseryLabel(score);
   const speedIndex = SPEEDS.findIndex(
     (speed) => speed.value === config.bandwidthKbps,
   );
+  const activeSpeedIndex = speedIndex < 0 ? 0 : speedIndex;
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    const pendingIds = pendingRequestIds.current;
+    const reasons = failureReasons.current;
+    return () => {
+      unmountedRef.current = true;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+      pendingIds.clear();
+      reasons.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) {
@@ -199,24 +234,53 @@ export default function Home() {
       return;
     }
 
+    let claimTimer: number | null = null;
+
     const onMessage = (event: MessageEvent) => {
-      if (event.data?.type === "CHAOS_FAILURE" && event.data.requestId) {
-        failureReasons.current.set(event.data.requestId, event.data.reason);
+      if (event.origin && event.origin !== window.location.origin) return;
+      const data = event.data as { type?: unknown; requestId?: unknown; reason?: unknown } | null;
+      if (
+        data?.type === "CHAOS_FAILURE" &&
+        typeof data.requestId === "string" &&
+        pendingRequestIds.current.has(data.requestId) &&
+        (data.reason === "dns-down" || data.reason === "packet-loss")
+      ) {
+        failureReasons.current.set(data.requestId, data.reason);
       }
     };
-    const onControllerChange = () => setEngineReady(true);
+    const onControllerChange = () => {
+      if (claimTimer !== null) {
+        window.clearTimeout(claimTimer);
+        claimTimer = null;
+      }
+      setEngineBypassed(false);
+      setEngineReady(true);
+    };
 
     navigator.serviceWorker.addEventListener("message", onMessage);
     navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
     navigator.serviceWorker
       .register("/chaos-sw.js", { scope: "/" })
       .then(() => navigator.serviceWorker.ready)
-      .then(() => {
-        if (navigator.serviceWorker.controller) setEngineReady(true);
+      .then((registration) => {
+        if (unmountedRef.current) return;
+        if (navigator.serviceWorker.controller) {
+          setEngineReady(true);
+          return;
+        }
+        registration.active?.postMessage({ type: "CHAOS_CLAIM" });
+        claimTimer = window.setTimeout(() => {
+          if (!unmountedRef.current && !navigator.serviceWorker.controller) {
+            setEngineBypassed(true);
+          }
+        }, 1_500);
       })
-      .catch(() => setEngineError(true));
+      .catch(() => {
+        if (!unmountedRef.current) setEngineError(true);
+      });
 
     return () => {
+      if (claimTimer !== null) window.clearTimeout(claimTimer);
       navigator.serviceWorker.removeEventListener("message", onMessage);
       navigator.serviceWorker.removeEventListener(
         "controllerchange",
@@ -239,14 +303,21 @@ export default function Home() {
   }, [config, engineReady]);
 
   const sendTest = useCallback(async () => {
-    if (!engineReady || runningRef.current) return;
+    if (!engineReady || runningRef.current || unmountedRef.current) return;
 
     runningRef.current = true;
     setRunning(true);
     const id = crypto.randomUUID();
+    pendingRequestIds.current.add(id);
     const started = performance.now();
     const controller = new AbortController();
+    activeAbortRef.current = controller;
     const timer = window.setTimeout(() => controller.abort(), 45_000);
+
+    navigator.serviceWorker.controller?.postMessage({
+      type: "CHAOS_CONFIG",
+      config: configRef.current,
+    });
 
     try {
       const response = await fetch(
@@ -254,6 +325,8 @@ export default function Home() {
         { cache: "no-store", signal: controller.signal },
       );
       const body = await response.arrayBuffer();
+      if (unmountedRef.current) return;
+
       const duration = Math.max(1, performance.now() - started);
       const failure = response.headers.get("x-chaos-failure");
       const ok = response.ok;
@@ -278,7 +351,10 @@ export default function Home() {
         ...current,
       ].slice(0, 24));
     } catch (error) {
+      if (unmountedRef.current) return;
       await new Promise((resolve) => window.setTimeout(resolve, 30));
+      if (unmountedRef.current) return;
+
       const reason = failureReasons.current.get(id);
       const duration = Math.max(1, performance.now() - started);
       const aborted = error instanceof DOMException && error.name === "AbortError";
@@ -302,9 +378,15 @@ export default function Home() {
       ].slice(0, 24));
     } finally {
       window.clearTimeout(timer);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      pendingRequestIds.current.delete(id);
       failureReasons.current.delete(id);
       runningRef.current = false;
-      setRunning(false);
+      if (!unmountedRef.current) {
+        setRunning(false);
+      }
     }
   }, [engineReady, payloadKb]);
 
@@ -346,13 +428,15 @@ export default function Home() {
           <span className="brand-mark">IC</span>
           <span>Internet Chaos Simulator</span>
         </a>
-        <div className={`engine-status ${engineReady ? "is-ready" : ""}`}>
+        <div className={`engine-status ${engineReady ? "is-ready" : ""}`} role="status">
           <span className="status-dot" />
           {engineError
             ? "此浏览器不支持折磨引擎"
             : engineReady
               ? "折磨引擎已就绪"
-              : "正在接通刑具…"}
+              : engineBypassed
+                ? "强制刷新跳过了拦截，请普通刷新页面"
+                : "正在接通刑具…"}
         </div>
       </header>
 
@@ -405,7 +489,7 @@ export default function Home() {
         </div>
         <div className="preset-grid">
           {PRESETS.map((preset) => {
-            const active = JSON.stringify(config) === JSON.stringify(preset.config);
+            const active = isSameConfig(config, preset.config);
             return (
               <button
                 className={`preset-card ${active ? "is-active" : ""}`}
@@ -483,16 +567,18 @@ export default function Home() {
             </span>
             <input
               aria-label="下载速度"
+              aria-valuetext={`${SPEEDS[activeSpeedIndex].label} (${formatSpeed(config.bandwidthKbps)})`}
               type="range"
               min={0}
               max={SPEEDS.length - 1}
               step={1}
-              value={speedIndex < 0 ? 0 : speedIndex}
+              value={activeSpeedIndex}
               style={{
-                "--progress": `${((speedIndex < 0 ? 0 : speedIndex) / (SPEEDS.length - 1)) * 100}%`,
+                "--progress": `${(activeSpeedIndex / (SPEEDS.length - 1)) * 100}%`,
               } as CSSProperties}
               onChange={(event) => {
                 const speed = SPEEDS[Number(event.target.value)];
+                if (!speed) return;
                 setConfig((current) => ({
                   ...current,
                   bandwidthKbps: speed.value,
@@ -500,7 +586,7 @@ export default function Home() {
               }}
             />
             <span className="control-hint">
-              当前档位：{SPEEDS[speedIndex < 0 ? 0 : speedIndex].label}
+              当前档位：{SPEEDS[activeSpeedIndex].label}
             </span>
           </label>
           <label className={`control-card dns-card ${config.dnsDown ? "is-on" : ""}`}>
@@ -592,21 +678,22 @@ export default function Home() {
               <span>{results.length ? `${results.length} 次采样` : "等待首个请求"}</span>
             </div>
             <div className="bar-chart" aria-label="最近请求耗时图">
-              {(results.length ? [...results].reverse().slice(-16) : Array.from({ length: 16 })).map(
-                (result, index) => {
-                  const height = result
-                    ? Math.max(8, Math.round((result.duration / maxDuration) * 100))
-                    : 8 + ((index * 13) % 34);
-                  return (
-                    <span
-                      key={result?.id ?? index}
-                      className={result ? (result.ok ? "is-ok" : "is-fail") : "is-idle"}
-                      style={{ height: `${height}%` }}
-                      title={result ? `${Math.round(result.duration)} ms · ${result.status}` : undefined}
-                    />
-                  );
-                },
-              )}
+              {(results.length
+                ? [...results].reverse().slice(-16)
+                : Array.from<TestResult | undefined>({ length: 16 })
+              ).map((result, index) => {
+                const height = result
+                  ? Math.max(8, Math.round((result.duration / maxDuration) * 100))
+                  : 8 + ((index * 13) % 34);
+                return (
+                  <span
+                    key={result ? result.id : index}
+                    className={result ? (result.ok ? "is-ok" : "is-fail") : "is-idle"}
+                    style={{ height: `${height}%` }}
+                    title={result ? `${Math.round(result.duration)} ms · ${result.status}` : undefined}
+                  />
+                );
+              })}
             </div>
             <div className="metric-grid">
               <div>
